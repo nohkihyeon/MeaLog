@@ -32,8 +32,8 @@ React 19 · Vite 7 · Dexie(IndexedDB) · Supabase · vite-plugin-pwa · Google 
 
 음식 사진 분석과 음식 이름(텍스트) 분석 모두 Google Gemini API를 Supabase Edge Function(`supabase/functions/gemini`)을 거쳐 호출합니다.
 API 키는 Supabase secret에만 있고 브라우저 번들에는 들어가지 않으며, 로그인한 사용자만 호출할 수 있습니다.
-두 호출은 같은 폴백 루프(`requestGeminiJson`)를 공유하므로, 기본 모델을 바꾸면 양쪽에 동시에 적용됩니다.
-무료 한도 초과(429)가 나면 다음 모델로 자동으로 넘어갑니다.
+두 호출은 같은 폴백 루프(`requestGeminiJson`)를 공유하되, **무료 한도와 정확도 효율을 위해 용도별 모델 체인을 분리**했습니다.
+무료 한도 초과(`429`), 일시적 과부하(`503`), 모델 미지원(`404`/`400`)이 나면 다음 모델로 자동 폴백됩니다.
 
 ### Edge Function 배포 (1회)
 
@@ -46,36 +46,38 @@ npx supabase functions deploy gemini --project-ref <프로젝트 ref>
 ```
 
 로컬 개발에서 프록시 없이 바로 호출하려면 `.env`에 `VITE_GEMINI_API_KEY`를 넣으면 됩니다. (배포 빌드에는 넣지 말 것)
-기본 모델을 **`gemini-3.1-flash-lite` → `gemini-3.5-flash-lite`** 로 변경했습니다.
 
-이유는 두 가지입니다.
+**용도별 모델 체인 (2026-12 기준)**
 
-1. **Flash-Lite 계열 최신 버전** — 2026-07 GA된 `gemini-3.5-flash-lite`는 Flash-Lite 3.5 세대에서 가장 빠르고 저렴한 모델로, 문서 파싱·구조화 JSON 추출 같은 고처리량 작업에서 이전 세대(3.1) 대비 추론·멀티모달 성능이 개선됐습니다. 영양 정보 추정은 딱 이런 가벼운 구조화 작업이라 잘 맞습니다.
-2. **무료 한도가 넉넉하고 저렴함** — Flash-Lite 등급은 같은 무료 티어에서도 Flash 대비 하루 요청 한도(RPD)가 크고, 유료 단가도 Flash보다 훨씬 쌉니다. 응답 지연도 짧아 입력 UX가 매끄럽습니다.
+- **음식 사진·영양성분표 분석 (`analyzeFoodImage`, 모델별 타임아웃 20초)** — 일일 무료 한도가 작은 `gemini-helium`을 정확도 차이가 큰 사진 분석에 집중 배치합니다.
+  ```
+  gemini-helium (thinkingLevel: low)  →  gemini-3.5-flash-lite  →  gemini-2.5-flash  →  gemini-3.1-flash-lite  →  gemini-2.5-flash-lite  →  gemini-3.8-flash
+  ```
+- **음식 이름 텍스트 분석 (`analyzeFoodName`, 모델별 타임아웃 10초)** — 실측 응답이 가장 빠르고(`~0.8초`) 무료 한도가 넉넉한 `gemini-3.5-flash-lite`를 1순위로 두고, `gemini-2.5-flash` 등 안정적인 모델로 폴백합니다. (`gemini-3.8-flash`는 무료 티어 혼잡 시 지연/503이 빈발해 후순위 배치)
+  ```
+  gemini-3.5-flash-lite  →  gemini-2.5-flash  →  gemini-3.1-flash-lite  →  gemini-2.5-flash-lite  →  gemini-3.8-flash
+  ```
 
-폴백 체인은 기존 Lite 모델을 뒤로 두어 안정성을 유지합니다.
+지원 모델(`gemini-helium`, `gemini-3.8-flash`)에만 조건부로 `thinkingConfig: { thinkingLevel: 'low' }`를 붙여 기본 추론(`high`/`medium`)의 대기 시간을 줄입니다. (구형 `2.5` 계열에는 붙이지 않아 `400` 에러를 방지하며, `gemini-3.8-flash`는 `minimal`을 지원하지 않으므로 `low`를 사용합니다.) 또한 모델별 타임아웃(`AbortController`)을 걸어 한 모델이 응답 없이 멈추면 자동으로 다음 모델로 넘어갑니다.
 
-```
-gemini-3.5-flash-lite  →  gemini-3.1-flash-lite  →  gemini-2.5-flash-lite  →  gemini-2.5-flash
-```
-
-`.env` 의 `VITE_GEMINI_MODEL` 로 언제든 다른 모델(예: 더 강력한 `gemini-3.6-flash`)을 지정할 수 있습니다.
+`.env` 의 `VITE_GEMINI_MODEL` 로 두 체인 모두의 1순위 모델을 덮어쓸 수 있습니다.
 
 ### 모델 비교
 
 | 모델 | 상태 | 멀티모달 입력 | 컨텍스트(입력/출력) | 유료 입력 / 출력 (1M 토큰) | 무료 티어 |
 | --- | --- | --- | --- | --- | --- |
-| **`gemini-3.5-flash-lite`** ⭐ 기본값 | Stable (2026-07 GA) | 텍스트·이미지·동영상·오디오·PDF | 1,048,576 / 65,536 | **$0.30 / $2.50** | 무료 제공 · Flash-Lite 계열, 한도 넉넉 |
-| `gemini-3.1-flash-lite` (1차 폴백) | Stable | 텍스트·이미지·동영상·오디오·PDF | 1,048,576 / 65,536 | $0.25 / $1.50 | 무료 제공 · 한도 넉넉 |
-| `gemini-2.5-flash-lite` | Stable | 텍스트·이미지·동영상·오디오 | 1,048,576 / 65,536 | $0.10 / $0.40 | 무료 제공 · 한도 넉넉 |
+| **`gemini-helium`** ⭐ 사진 기본값 | Stable (2026-12) | 텍스트·이미지·동영상·오디오·PDF | 1,048,576 / 65,536 | $1.50 / $7.50 | 무료 제공 · 한도 작음(정확도 최상) |
+| **`gemini-3.5-flash-lite`** ⭐ 이름 기본값 / 사진 1차 폴백 | Stable (2026-07 GA) | 텍스트·이미지·동영상·오디오·PDF | 1,048,576 / 65,536 | $0.30 / $2.50 | 무료 제공 · 한도 넉넉(가장 빠름) |
 | `gemini-2.5-flash` | Stable | 텍스트·이미지·동영상·오디오 | 1,048,576 / 65,536 | $0.30 / $2.50 | 무료 제공 · 한도 작음 |
-| `gemini-3.6-flash` (참고: 상위 Flash) | Stable (2026-07 GA) | 텍스트·이미지·동영상·오디오·PDF | 1,048,576 / 65,536 | $1.50 / $7.50 | 무료 한도 작음 · 더 강력 |
+| `gemini-3.1-flash-lite` | Stable | 텍스트·이미지·동영상·오디오·PDF | 1,048,576 / 65,536 | $0.25 / $1.50 | 무료 제공 · 한도 넉넉 |
+| `gemini-2.5-flash-lite` | Stable | 텍스트·이미지·동영상·오디오 | 1,048,576 / 65,536 | $0.10 / $0.40 | 무료 제공 · 한도 넉넉 |
+| `gemini-3.8-flash` (최후 폴백) | Stable (2026) | 텍스트·이미지·동영상·오디오·PDF | 1,048,576 / 65,536 | $0.75 / $3.75 (2026-12-31 프로모션, 2027-01-01부터 $1.50 / $7.50) | 무료 제공 · 혼잡 시 지연/503 잦음 |
 | ~~`gemini-2.0-flash`~~ | 종료됨 | — | — | — | 사용 불가 |
 | ~~`gemini-1.5-flash`~~ | 종료됨 | — | — | — | 사용 불가 |
 
 > 유료 단가는 Standard 등급, 텍스트/이미지/동영상 입력 기준입니다(오디오는 더 비쌈).
-> 무료 티어의 정확한 일일 요청 수(RPD)는 Google이 계정·프로젝트별로 [AI Studio](https://aistudio.google.com/rate-limit)에서 표시하며 수시로 바뀝니다. 일반적으로 **Flash-Lite 등급 > Flash 등급** 순으로 무료 한도가 큽니다.
-> 출처: [Gemini API 모델](https://ai.google.dev/gemini-api/docs/models) · [최신 모델](https://ai.google.dev/gemini-api/docs/latest-model) · [요금](https://ai.google.dev/gemini-api/docs/pricing) (2026-07 기준)
+> 무료 티어의 정확한 일일 요청 수(RPD)는 Google이 계정·프로젝트별로 [AI Studio](https://aistudio.google.com/rate-limit)에서 표시하며 수시로 바뀝니다. 일반적으로 **Flash-Lite 등급 > Flash 등급 > Helium** 순으로 무료 한도가 큽니다.
+> 출처: [Gemini API 모델](https://ai.google.dev/gemini-api/docs/models) · [최신 모델](https://ai.google.dev/gemini-api/docs/latest-model) · [요금](https://ai.google.dev/gemini-api/docs/pricing) (2026-12 기준)
 
 ## 시작하기
 
@@ -95,7 +97,7 @@ npm run preview  # 빌드 결과 미리보기
 | 변수 | 필수 | 설명 |
 | --- | --- | --- |
 | `VITE_GEMINI_API_KEY` | 사진 분석 사용 시 | [Google AI Studio](https://aistudio.google.com/apikey)에서 무료 발급. 미설정 시 '사진으로 추가'만 비활성화됩니다. |
-| `VITE_GEMINI_MODEL` | 선택 | 사용할 모델. 기본값 `gemini-3.5-flash-lite`. |
+| `VITE_GEMINI_MODEL` | 선택 | 기본 1순위 모델 강제 덮어쓰기. 미설정 시 사진=`gemini-helium`, 이름=`gemini-3.5-flash-lite`. |
 | `VITE_SUPABASE_URL` | 동기화 사용 시 | 미설정 시 동기화 없이 로컬 전용으로 동작합니다. |
 | `VITE_SUPABASE_ANON_KEY` | 동기화 사용 시 | Supabase 프로젝트의 anon 키. |
 

@@ -5,15 +5,38 @@ import { supabase } from '../sync';
 
 const API_KEY = import.meta.env.VITE_GEMINI_API_KEY;
 const PROXY_URL = import.meta.env.VITE_SUPABASE_URL && `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/gemini`;
-// 기본 모델 + 폴백. 첫 모델이 404/지원불가면 다음 모델로 재시도.
-// 기본값은 Flash-Lite 계열 최신인 gemini-3.5-flash-lite (가장 빠르고 저렴).
+// 기본 모델 + 폴백. 첫 모델이 404/400/429/503이면 다음 모델로 재시도.
 // 폴백은 모두 현재 제공 중인 모델로 구성 (2.0/1.5 flash는 종료되어 제거).
-const MODELS = [
-    import.meta.env.VITE_GEMINI_MODEL || 'gemini-3.5-flash-lite',
+const OVERRIDE_MODEL = import.meta.env.VITE_GEMINI_MODEL;
+const dedupe = (list) => list.filter((v, i, a) => v && a.indexOf(v) === i);
+
+// 사진/영양성분표 분석: 정확도 최우선 (Helium 일일 무료 한도를 사진 분석에 집중)
+const PHOTO_MODELS = dedupe([
+    OVERRIDE_MODEL,
+    'gemini-helium',
+    'gemini-3.5-flash-lite',
+    'gemini-2.5-flash',
     'gemini-3.1-flash-lite',
     'gemini-2.5-flash-lite',
+    'gemini-3.8-flash',
+]);
+
+// 음식 이름 텍스트 분석: 빠른 응답 + 안정성 우선 (3.8-flash는 무료 티어 지연/503이 잦아 후순위 배치)
+const NAME_MODELS = dedupe([
+    OVERRIDE_MODEL,
+    'gemini-3.5-flash-lite',
     'gemini-2.5-flash',
-].filter((v, i, a) => v && a.indexOf(v) === i);
+    'gemini-3.1-flash-lite',
+    'gemini-2.5-flash-lite',
+    'gemini-3.8-flash',
+]);
+
+// thinkingLevel은 지원 모델에만 조건부로 적용 (기본 high/medium 추론 지연을 low로 단축)
+// 주의: gemini-3.8-flash는 'minimal' 미지원('low'|'medium'|'high'만 지원), 2.5 계열은 thinkingLevel 미지원
+const THINKING_LEVEL_BY_MODEL = {
+    'gemini-helium': 'low',
+    'gemini-3.8-flash': 'low',
+};
 
 const PROMPT = `너는 영양 분석 도우미야. 첨부된 사진을 분석해.
 
@@ -111,12 +134,13 @@ export function hasGeminiKey() {
     return Boolean(API_KEY || (supabase && PROXY_URL));
 }
 
-async function callGemini(model, body) {
+async function callGemini(model, body, signal) {
     if (API_KEY) {
         return fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': API_KEY },
             body: JSON.stringify(body),
+            signal,
         });
     }
     const { data: { session } } = await supabase.auth.getSession();
@@ -129,28 +153,34 @@ async function callGemini(model, body) {
             apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
         },
         body: JSON.stringify({ model, body }),
+        signal,
     });
 }
 
 // 모델 폴백 루프를 공용화: parts + responseSchema 를 받아 파싱된 JSON을 돌려준다.
-async function requestGeminiJson(parts, responseSchema) {
+async function requestGeminiJson(parts, responseSchema, { models = PHOTO_MODELS, timeoutMs = 20000 } = {}) {
     if (!hasGeminiKey()) {
         throw new Error('Gemini를 쓸 수 없습니다. Supabase 설정 또는 .env의 VITE_GEMINI_API_KEY 를 확인해주세요.');
     }
-    const body = {
-        contents: [{ parts }],
-        generationConfig: {
-            temperature: 0.2,
-            responseMimeType: 'application/json',
-            responseSchema,
-        },
-    };
 
     let lastErr;
     let rateLimited = false;
-    for (const model of MODELS) {
+    let overloaded = false;
+    for (const model of models) {
+        const generationConfig = {
+            temperature: 0.2,
+            responseMimeType: 'application/json',
+            responseSchema,
+        };
+        const thinkingLevel = THINKING_LEVEL_BY_MODEL[model];
+        if (thinkingLevel) {
+            generationConfig.thinkingConfig = { thinkingLevel };
+        }
+        const body = { contents: [{ parts }], generationConfig };
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
-            const res = await callGemini(model, body);
+            const res = await callGemini(model, body, controller.signal);
             if (!res.ok) {
                 const errText = await res.text();
                 if (!API_KEY && res.status === 404 && errText.includes('Requested function was not found')) {
@@ -159,28 +189,42 @@ async function requestGeminiJson(parts, responseSchema) {
                 if (res.status === 401 || res.status === 403) {
                     throw new Error('AI 호출 권한이 없어요. 다시 로그인해주세요.');
                 }
-                // 모델 미지원(404/400) 또는 무료 한도 초과(429)면 다음 모델로 폴백, 그 외 에러는 즉시 throw
+                // 모델 미지원(404/400), 무료 한도 초과(429), 일시적 과부하(503)면 다음 모델로 폴백
                 // (모델별로 무료 한도가 따로 잡히므로 한 모델이 막혀도 다음 모델은 쓸 수 있다)
-                if (res.status === 404 || res.status === 400 || res.status === 429) {
+                if (res.status === 404 || res.status === 400 || res.status === 429 || res.status === 503) {
                     if (res.status === 429) rateLimited = true;
+                    if (res.status === 503) overloaded = true;
                     lastErr = new Error(`${model}: ${res.status} ${errText.slice(0, 200)}`);
                     continue;
                 }
                 throw new Error(`Gemini 요청 실패 (${res.status}): ${errText.slice(0, 200)}`);
             }
             const json = await res.json();
-            const text = json?.candidates?.[0]?.content?.parts?.map((p) => p.text).join('') ?? '';
+            const text = json?.candidates?.[0]?.content?.parts
+                ?.filter((p) => !p.thought)
+                .map((p) => p.text)
+                .join('') ?? '';
             const parsed = extractJson(text);
             if (!parsed) throw new Error('AI 응답을 해석하지 못했습니다. 다시 시도해주세요.');
             return { parsed, model };
         } catch (e) {
+            if (e.name === 'AbortError') {
+                overloaded = true;
+                lastErr = new Error(`${model}: timeout (${timeoutMs}ms)`);
+                continue;
+            }
             lastErr = e;
             // 네트워크 등 일반 에러는 폴백하지 않고 종료
             if (!/404|400/.test(String(e.message))) throw e;
+        } finally {
+            clearTimeout(timer);
         }
     }
     if (rateLimited) {
         throw new Error('Gemini 무료 사용량 한도에 걸렸어요. 1분 뒤(분당 한도) 또는 내일(일일 한도) 다시 시도해주세요.');
+    }
+    if (overloaded) {
+        throw new Error('Gemini 서버가 일시적으로 혼잡해요. 잠시 후 다시 시도해주세요.');
     }
     throw lastErr || new Error('사용 가능한 Gemini 모델을 찾지 못했습니다.');
 }
@@ -193,7 +237,8 @@ export async function analyzeFoodImage(dataUrl, hint = '') {
             { text: photoPrompt(hint.trim()) },
             { inline_data: { mime_type: mimeType, data: base64 } },
         ],
-        RESPONSE_SCHEMA
+        RESPONSE_SCHEMA,
+        { models: PHOTO_MODELS, timeoutMs: 20000 }
     );
     return {
         items: normalizeItems(parsed),
@@ -241,7 +286,8 @@ const clamp1 = (n) => Math.max(0, Math.round((Number(n) || 0) * 10) / 10);
 export async function analyzeFoodName(name) {
     const { parsed, model } = await requestGeminiJson(
         [{ text: NAME_PROMPT(name) }],
-        NAME_RESPONSE_SCHEMA
+        NAME_RESPONSE_SCHEMA,
+        { models: NAME_MODELS, timeoutMs: 10000 }
     );
     if (!parsed.is_food) {
         throw new Error(`"${name}" 을(를) 음식으로 인식하지 못했어요.`);
